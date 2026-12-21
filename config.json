@@ -1,0 +1,97 @@
+{
+  "id": "remotesigner",
+  "name": "Remote Signer",
+  "short_description": "Run a NIP-46 bunker with per-client signing policies",
+  "version": "0.1.0",
+  "min_lnbits_version": "1.8.0-rc1",
+  "extension_type": "wasm",
+  "admin_only": true,
+  "warning": "Development build for isolated FakeWallet testing only.",
+  "ui_routes": [
+    {
+      "path": "/remotesigner",
+      "entrypoint": "ui/index.html",
+      "auth": "user"
+    }
+  ],
+  "api_routes": [
+    {
+      "method": "POST",
+      "path": "/manage",
+      "export": "manage",
+      "auth": "user",
+      "response_mode": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/dashboard",
+      "export": "dashboard",
+      "auth": "user",
+      "response_mode": "http"
+    }
+  ],
+  "permissions": [
+    {
+      "id": "ext.storage.read",
+      "description": "Load your settings and records."
+    },
+    {
+      "id": "ext.storage.write",
+      "description": "Persist your settings and records."
+    },
+    {
+      "id": "ext.storage.transaction",
+      "description": "Keep concurrent changes consistent."
+    },
+    {
+      "id": "utils.basic",
+      "description": "Generate secure identifiers and validate input."
+    },
+    {
+      "id": "websocket.connect",
+      "description": "Connect to the configured public Nostr relay."
+    },
+    {
+      "id": "scheduler.user",
+      "description": "Restore the owner's named relay connection after disconnects or restart.",
+      "policies": [
+        {
+          "handler": "maintain",
+          "cron_expression": "* * * * *",
+          "timezone": "UTC",
+          "max_jobs_per_user": 4
+        }
+      ]
+    }
+  ],
+  "wasm": {
+    "module": "wasm/remotesigner.wasm",
+    "wit": "wasm/remotesigner.wit",
+    "world": "remotesigner",
+    "exports": [
+      {
+        "name": "manage",
+        "visibility": "authenticated",
+        "sync": true
+      },
+      {
+        "name": "dashboard",
+        "visibility": "authenticated",
+        "sync": true
+      },
+      {
+        "name": "relay",
+        "visibility": "event",
+        "sync": true
+      },
+      {
+        "name": "maintain",
+        "visibility": "event",
+        "sync": true
+      }
+    ]
+  },
+  "events": {
+    "onWebSocket": "relay"
+  }
+}
