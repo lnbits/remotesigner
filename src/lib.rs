@@ -5,6 +5,9 @@ type Res<T = V> = Result<T, &'static str>;
 
 const E: &str = "entries";
 const O: &str = "orders";
+const R: &str = "relays";
+const MAX_RELAYS: usize = 4;
+const MAX_CATALOG: u32 = 32;
 fn id() -> String {
     h::random_id(&h::RandomIdRequest { prefix: "r".into() }).id
 }
@@ -80,7 +83,7 @@ fn rows(table: &str, filter: V, offset: u32) -> Res<Vec<V>> {
         search_fields: vec![],
         sort_by: "id".into(),
         descending: false,
-        limit: 8,
+        limit: if table == R { MAX_CATALOG } else { 8 },
         offset,
         tx_id: None,
     });
@@ -93,6 +96,7 @@ fn wallet_list() -> Vec<V> {
 fn owner_view(mut v: V) -> V {
     for k in [
         "secret",
+        "generation",
         "wrapped",
         "response",
         "posts",
@@ -117,9 +121,10 @@ fn owner_view(mut v: V) -> V {
 }
 fn dashboard(v: V) -> Res {
     let offset = num(&v, "offset").min(1_000_000) as u32;
+    let catalog = rows(R, json!({}), 0)?;
     let entries: Vec<_> = rows(E, json!({}), offset)?
         .into_iter()
-        .map(owner_view)
+        .map(|e| connection_view(e, &catalog))
         .collect();
     let filter = if text(&v, "identity").is_empty() {
         json!({})
@@ -136,13 +141,107 @@ fn dashboard(v: V) -> Res {
             owner_view(o)
         })
         .collect();
-    Ok(json!({"entries":entries,"orders":orders,"wallets":wallet_list()}))
+    let library: Vec<_> = catalog.iter().map(|r| json!({"id":r["id"],"url":r["wallet"],"connections":r["members"].as_object().map_or(0, |m| m.len())})).collect();
+    Ok(json!({"entries":entries,"orders":orders,"wallets":wallet_list(),"relays":library}))
+}
+// Middleware may audit request bodies before the guest runs. The browser
+// encrypts sensitive operations to a fresh owner-scoped NIP-44 key. Only
+// its public half and the challenge ID ever leave this endpoint.
+fn prepare(v: &V) -> Res {
+    let operation = field(v, "operation")?;
+    if !matches!(operation, "create" | "pair" | "approve") {
+        return Err("Invalid encrypted operation");
+    }
+    let previous = rows("challenges", json!({}), 0)?;
+    let keys = nip::generate_keypair();
+    let nonce = id();
+    let challenge =
+        json!({"id":nonce,"operation":operation,"secret":keys.private_key,"expires":now()+60});
+    tx(|t| {
+        for old in previous {
+            discard_challenge(field(&old, "id")?, t)?;
+        }
+        put("challenges", &challenge, Some(t))
+    })?;
+    Ok(json!({"nonce":nonce,"publicKey":keys.public_key}))
+}
+fn discard_challenge(key: &str, t: &str) -> Res<()> {
+    if !h::storage_delete(&h::StorageDeleteRequest {
+        table: "challenges".into(),
+        id: key.into(),
+        tx_id: Some(t.into()),
+    })
+    .ok
+    {
+        return Err("Challenge unavailable");
+    }
+    Ok(())
+}
+fn open_envelope(v: &V) -> Res {
+    let nonce = field(v, "nonce")?;
+    let challenge = tx(|t| {
+        let c = get("challenges", nonce, Some(t))?;
+        discard_challenge(nonce, t)?;
+        Ok(c)
+    })?;
+    if num(&challenge, "expires") <= now() {
+        return Err("Challenge expired");
+    }
+    let clear = nip::nip44_decrypt(&nip::DecryptInput {
+        private_key: field(&challenge, "secret")?.into(),
+        public_key: field(v, "sender")?.into(),
+        ciphertext: field_unbounded(v, "ciphertext")?.into(),
+    });
+    let body: V = serde_json::from_str(&clear.plaintext).map_err(|_| "Invalid sealed request")?;
+    if body["nonce"] != nonce || body["action"] != challenge["operation"] {
+        return Err("Mismatched sealed request");
+    }
+    Ok(body)
 }
 fn manage(v: V) -> Res {
+    let v = if v["action"] == "sealed" {
+        open_envelope(&v)?
+    } else {
+        if ["importKey", "unlock", "uri"]
+            .iter()
+            .any(|k| !text(&v, k).is_empty())
+        {
+            return Err("Encrypt sensitive fields before sending them");
+        }
+        if v["action"] == "prepare" {
+            return prepare(&v);
+        }
+        v
+    };
     if text(&v, "description").len() > 2000 {
         return Err("Description too long");
     }
     match text(&v, "action") {
+        "remember" => {
+            let url = relay_url(field(&v, "relay")?)?;
+            let saved = relay_record(&url)?;
+            Ok(json!({"id":saved["id"],"url":url}))
+        }
+        "forget" => {
+            let key = field(&v, "id")?;
+            let library = get(R, key, None)?;
+            if library["members"]
+                .as_object()
+                .is_some_and(|m| !m.is_empty())
+            {
+                return Err("Disconnect all users of this relay first");
+            }
+            if !h::storage_delete(&h::StorageDeleteRequest {
+                table: R.into(),
+                id: key.into(),
+                tx_id: None,
+            })
+            .ok
+            {
+                return Err("Could not remove relay");
+            }
+            Ok(json!({"removed":true}))
+        }
         "create" => {
             let origin = field(&v, "origin")?;
             let url = url::Url::parse(origin).map_err(|_| "Invalid origin")?;
@@ -425,6 +524,17 @@ fn incoming(e: &V, peer: &str, v: &V) -> Res {
     {
         return Err("Invalid request ID");
     }
+    // A client may re-encrypt an identical request on another relay. Claim
+    // every logical request before any RPC, including delegated decryption.
+    let receipt = format!("rpc-{}-{peer}-{request}", field(e, "id")?);
+    if !claim(&receipt, e)? {
+        reply(
+            e,
+            peer,
+            json!({"id":request,"result":null,"error":"Request already recorded"}),
+        )?;
+        return Ok(json!({"duplicate":true}));
+    }
     match dispatch(e, peer, v, request) {
         Ok(Some(result)) => reply(e, peer, json!({"id":request,"result":result}))?,
         Ok(None) => return Ok(json!({"queued":true})),
@@ -469,7 +579,7 @@ fn dispatch(e: &V, peer: &str, v: &V, request: &str) -> Res<Option<String>> {
             "ack".into()
         }
         "ping" => "pong".into(),
-        "switch_relays" => json!([e["relay"]]).to_string(),
+        "switch_relays" => json!(urls(e)).to_string(),
         "get_public_key" if permits(e, method) => field(e, "signer")?.into(),
         "sign_event" => {
             let event = unsigned(e, v)?;
@@ -628,7 +738,7 @@ fn parse_invitation(e: &V, uri: &str) -> Res<(String, String)> {
     for (name, value) in url.query_pairs() {
         match name.as_ref() {
             "relay" => {
-                matched |= url::Url::parse(&value).is_ok_and(|r| r.as_str() == text(e, "relay"))
+                matched |= url::Url::parse(&value).is_ok_and(|r| urls(e).contains(&r.as_str()))
             }
             "secret" => {
                 if value.is_empty() || secret.is_some() || value.len() > 256 {
@@ -673,6 +783,12 @@ fn admin(v: V) -> Res {
     }
     match action {
         "client" => add_client(&e, &v),
+        "relays" => {
+            if e["schedule"].is_string() {
+                return Err("Disconnect before changing relay selection");
+            }
+            Ok(owner_view(change(E, key, |row| select_relays(row, &v))?))
+        }
         "connect" => Ok(owner_view(connect(&e)?)),
         "pair" => {
             if e["peer"].is_string() || !alive(&e, now()) {
@@ -681,7 +797,7 @@ fn admin(v: V) -> Res {
             let (peer, secret) = parse_invitation(&e, field(&v, "uri")?)?;
             let connected = connect(&e)?;
             let paired = change(E, key, |row| {
-                if row["peer"].is_string() || connected["socket"] != row["socket"] {
+                if row["peer"].is_string() || connected["schedule"] != row["schedule"] {
                     return Err("Client changed");
                 }
                 row["peer"] = json!(peer);
@@ -702,10 +818,11 @@ fn admin(v: V) -> Res {
                 row["until"] = json!(now() + 600);
                 Ok(())
             })?;
-            let qs = url::form_urlencoded::Serializer::new(String::new())
-                .append_pair("relay", field(&e, "relay")?)
-                .append_pair("secret", &secret)
-                .finish();
+            let mut query = url::form_urlencoded::Serializer::new(String::new());
+            for url in urls(&e) {
+                query.append_pair("relay", url);
+            }
+            let qs = query.append_pair("secret", &secret).finish();
             Ok(json!({"bunker":format!("bunker://{}?{qs}",field(&e,"pubkey")?)}))
         }
         "revoke" | "retire" => {
@@ -714,7 +831,11 @@ fn admin(v: V) -> Res {
                 row["peer"] = V::Null;
                 row["secret"] = V::Null;
                 row["generation"] = json!(id());
-                if retired {
+                if !retired {
+                    // Invalidate even unseen old envelopes when the same peer
+                    // pairs again. Keep the signing identity unchanged.
+                    transport(row);
+                } else {
                     row["retired"] = json!(true);
                     row["privateKey"] = V::Null;
                     row["signingKey"] = V::Null;
@@ -726,6 +847,9 @@ fn admin(v: V) -> Res {
             if retired {
                 disconnect(&row)
             } else {
+                if row["schedule"].is_string() {
+                    subscribe(&row, true)?;
+                }
                 Ok(owner_view(row))
             }
         }
@@ -791,8 +915,8 @@ fn rejects_unpaired_signing() {
 }
 
 use lnbits::extension::nostr as nip;
-fn identity(e: &mut V, v: &V) -> Res<()> {
-    let url = url::Url::parse(field(v, "relay")?).map_err(|_| "Invalid relay")?;
+fn relay_url(value: &str) -> Res<String> {
+    let url = url::Url::parse(value).map_err(|_| "Invalid relay")?;
     if url.scheme() != "wss"
         || !url.username().is_empty()
         || url.password().is_some()
@@ -802,10 +926,48 @@ fn identity(e: &mut V, v: &V) -> Res<()> {
     {
         return Err("Use a public WSS relay");
     }
+    Ok(url.to_string())
+}
+fn urls(e: &V) -> Vec<&str> {
+    // v0.1 entries retain their original relay until explicitly edited.
+    match e["relays"].as_array() {
+        Some(relays) => relays.iter().filter_map(V::as_str).collect(),
+        None => vec![text(e, "relay")],
+    }
+}
+fn select_relays(e: &mut V, v: &V) -> Res<()> {
+    if v.get("relays").is_some() && !v["relays"].is_array() {
+        return Err("Invalid relay list");
+    }
+    let list = urls(v);
+    if !(1..=MAX_RELAYS).contains(&list.len())
+        || v["relays"]
+            .as_array()
+            .is_some_and(|r| r.len() != list.len())
+    {
+        return Err("Choose one to four public WSS relays");
+    }
+    let mut selected = vec![];
+    for value in list {
+        let url = relay_url(value)?;
+        if selected.contains(&url) || url.len() > 2000 {
+            return Err("Choose distinct public WSS relays");
+        }
+        selected.push(url);
+    }
+    e["relay"] = json!(selected[0]);
+    e["relays"] = json!(selected);
+    e["secret"] = V::Null;
+    Ok(())
+}
+fn transport(e: &mut V) {
     let keys = nip::generate_keypair();
-    e["relay"] = json!(url.as_str());
     e["privateKey"] = json!(keys.private_key);
     e["pubkey"] = json!(keys.public_key);
+}
+fn identity(e: &mut V, v: &V) -> Res<()> {
+    select_relays(e, v)?;
+    transport(e);
     Ok(())
 }
 fn sign(e: &V, event: V) -> Res {
@@ -831,7 +993,7 @@ use lnbits::extension::scheduler;
 fn maintain(v: V) -> Res {
     let e = get(E, field(&v["data"], "id")?, None)?;
     if e["active"] == true && e["schedule"] == v["scheduleId"] && e["schedule"].is_string() {
-        if e["signerId"].is_string() && signing_identity(&e).is_err() {
+        if !alive(&e, now()) || (e["signerId"].is_string() && signing_identity(&e).is_err()) {
             return disconnect(&e);
         }
         subscribe(&e, false)?;
@@ -845,21 +1007,48 @@ fn disconnect(e: &V) -> Res {
         row["socket"] = V::Null;
         Ok(())
     })?;
+    // Invalidate routing before external calls. A stale close callback
+    // must not remove a replacement socket or another connection's grant.
+    let key = field(e, "id")?;
+    let mut cleanup = vec![];
+    for mut route in rows(R, json!({}), 0)? {
+        if route["members"][key].is_null() {
+            continue;
+        }
+        let members = route["members"].as_object_mut().ok_or("Invalid relay")?;
+        members.remove(key);
+        let last = members.is_empty();
+        if route["socket"].is_string() {
+            cleanup.push((route.clone(), last));
+            if last {
+                route["socket"] = V::Null;
+            }
+        }
+        put(R, &route, None)?;
+    }
     if let Some(job) = e["schedule"].as_str() {
         scheduler::delete_schedule(&scheduler::DeleteRequest {
             id: job.into(),
             scope: "user".into(),
         });
     }
-    if let Some(socket) = e["socket"].as_str() {
-        h::websocket_close(&h::Connection {
-            connection_id: socket.into(),
-        });
+    for (route, last) in cleanup {
+        if last {
+            h::websocket_close(&h::Connection {
+                connection_id: field(&route, "socket")?.into(),
+            });
+        } else {
+            send(&route, json!(["CLOSE", key]))?;
+        }
     }
     Ok(owner_view(saved))
 }
 fn connect(e: &V) -> Res {
     let key = field(e, "id")?;
+    if !alive(e, now()) {
+        return Err("Policy expired");
+    }
+    let mut current = e.clone();
     if e["schedule"].is_null() {
         let saved = scheduler::set_schedule(&scheduler::Settings {
             id: None,
@@ -872,33 +1061,14 @@ fn connect(e: &V) -> Res {
         });
         let job: V =
             serde_json::from_str(&saved.schedule_json).map_err(|_| "Invalid schedule response")?;
-        change(E, key, |row| {
+        current = change(E, key, |row| {
+            row["socket"] = V::Null;
             row["schedule"] = json!(field(&job, "id")?);
             Ok(())
         })?;
     }
-    subscribe(e, true)
-}
-fn subscribe(e: &V, force: bool) -> Res {
-    let key = field(e, "id")?;
-    let c = h::websocket_open(&h::OpenRequest {
-        url: field(e, "relay")?.into(),
-        name: Some(key.into()),
-    });
-    if !force && e["socket"] == c.connection_id && e["relayState"] != "subscription closed" {
-        return Ok(e.clone());
-    }
-    let mut current = e.clone();
-    current["socket"] = json!(c.connection_id);
-    send(
-        &current,
-        json!(["REQ",key,{"kinds":[KIND],"#p":[e["pubkey"]],"since":now().saturating_sub(300)}]),
-    )?;
-    change(E, key, |entry| {
-        entry["socket"] = current["socket"].clone();
-        entry["relayState"] = json!("subscription requested");
-        Ok(())
-    })
+    subscribe(&current, true)?;
+    Ok(current)
 }
 fn reply(e: &V, peer: &str, data: V) -> Res<()> {
     let msg = nip::EncryptInput {
@@ -916,67 +1086,248 @@ fn reply(e: &V, peer: &str, data: V) -> Res<()> {
         row["delivery"] = json!("unconfirmed");
         Ok(())
     })?;
-    send(e, json!(["EVENT", event]))
+    // Fan out the same signed envelope in priority order. Clients can
+    // receive it on a backup even if their primary drops it or rejects it.
+    let key = field(e, "id")?;
+    let catalog = rows(R, json!({}), 0)?;
+    let mut sent = false;
+    let mut destinations = urls(e);
+    // A restart can leave other socket IDs stale until maintenance.
+    // Always use the current verified ingress before probing others.
+    destinations.sort_by_key(|url| *url != text(e, "ingress"));
+    for url in destinations {
+        if let Some(r) = catalog
+            .iter()
+            .find(|r| r["wallet"] == url && r["socket"].is_string() && live(&r["members"][key]))
+        {
+            let mut route = r.clone();
+            route["members"][key]["lastReply"] = event["id"].clone();
+            route["members"][key]["delivery"] = json!("unconfirmed");
+            put(R, &route, None)?;
+            send(&route, json!(["EVENT", event]))?;
+            sent = true;
+        }
+    }
+    if !sent {
+        return Err("Reconnect before resending");
+    }
+    Ok(())
 }
-fn relay(v: V) -> Res {
-    if v["type"] == "closed" {
-        let socket = field(&v, "connectionId")?;
-        for entry in rows(E, json!({"provider":socket}), 0)? {
-            if entry["socket"] == socket {
-                change(E, field(&entry, "id")?, |row| {
-                    row["socket"] = V::Null;
-                    row["relayState"] = json!("waiting for reconnect");
-                    Ok(())
-                })?;
-                break;
+fn claim(key: &str, e: &V) -> Res<bool> {
+    tx(|t| {
+        if h::storage_get(&h::StorageGetRequest {
+            table: "inbox".into(),
+            id: key.into(),
+            tx_id: Some(t.into()),
+        })
+        .data_json
+        .is_some()
+        {
+            return Ok(false);
+        }
+        put("inbox", &json!({"id":key,"parent":e["id"]}), Some(t))?;
+        Ok(true)
+    })
+}
+
+// Every export is synchronized per storage owner. One catalog row and
+// one named socket per URL, with independent subscriptions per client.
+fn relay_record(url: &str) -> Res {
+    let catalog = rows(R, json!({}), 0)?;
+    if let Some(record) = catalog.iter().find(|r| r["wallet"] == url) {
+        return Ok(record.clone());
+    }
+    if catalog.len() >= MAX_CATALOG as usize {
+        return Err("Remove an unused relay from the library first");
+    }
+    let record = json!({"id":id(),"wallet":url,"members":{}});
+    put(R, &record, None)?;
+    Ok(record)
+}
+fn live(member: &V) -> bool {
+    matches!(
+        text(member, "state"),
+        "subscribed" | "subscription requested"
+    )
+}
+fn connection_view(mut entry: V, catalog: &[V]) -> V {
+    let key = text(&entry, "id");
+    let health: Vec<_> = urls(&entry)
+        .into_iter()
+        .map(|url| {
+            let route = catalog.iter().find(|r| r["wallet"] == url);
+            let member = route.map(|r| &r["members"][key]).unwrap_or(&V::Null);
+            let state = member["state"]
+                .as_str()
+                .unwrap_or(if entry["schedule"].is_string() {
+                    "waiting for reconnect"
+                } else {
+                    "disconnected"
+                });
+            json!({
+                "url":url, "state":state, "failures":num(member,"failures"),
+                "retryAt":num(member,"retryAt"), "delivery":member["delivery"]
+            })
+        })
+        .collect();
+    let preferred = health.iter().find(|member| live(member));
+    entry["relayState"] = preferred
+        .or(health.first())
+        .map_or(V::Null, |m| m["state"].clone());
+    entry["preferred"] = preferred.map_or(V::Null, |m| m["url"].clone());
+    entry["connected"] = json!(entry["schedule"].is_string());
+    entry["health"] = json!(health);
+    owner_view(entry)
+}
+fn backoff(member: &mut V, state: &str, time: u64) {
+    // At most one scheduled attempt per minute. A first CLOSED can be
+    // retried on the next tick. Repeated failures wait up to 15 minutes.
+    let failures = (num(member, "failures") + 1).min(5);
+    let delay = if failures == 1 && state == "subscription closed" {
+        0
+    } else {
+        (60_u64 << (failures - 1)).min(900)
+    };
+    member["state"] = json!(state);
+    member["failures"] = json!(failures);
+    member["retryAt"] = json!(time + delay);
+}
+fn subscribe(e: &V, force: bool) -> Res<()> {
+    let key = field(e, "id")?;
+    let mut routes = urls(e)
+        .into_iter()
+        .map(relay_record)
+        .collect::<Res<Vec<_>>>()?;
+    // An open/send host failure traps the invocation. Try healthy or
+    // untried routes before retrying previously failed handshakes.
+    routes.sort_by_key(|r| num(&r["members"][key], "failures"));
+    for mut route in routes {
+        let time = now();
+        let old = route["members"][key].clone();
+        if !force && !live(&old) && num(&old, "retryAt") > time {
+            continue;
+        }
+        // Persist the attempt before crossing the host boundary, including
+        // probes after host restart when an old socket ID may be stale.
+        backoff(&mut route["members"][key], "waiting for reconnect", time);
+        put(R, &route, None)?;
+        let c = h::websocket_open(&h::OpenRequest {
+            url: field(&route, "wallet")?.into(),
+            name: Some(field(&route, "id")?.into()),
+        });
+        let same = route["socket"] == c.connection_id;
+        if !same {
+            route["socket"] = json!(c.connection_id);
+            for (id, m) in route["members"].as_object_mut().ok_or("Invalid relay")? {
+                if id != key && live(m) {
+                    m["state"] = json!("waiting for reconnect");
+                }
             }
         }
+        if !force
+            && same
+            && live(&old)
+            && (old["state"] == "subscribed" || num(&old, "retryAt") > time)
+        {
+            route["members"][key] = old;
+        } else {
+            send(
+                &route,
+                json!(["REQ",key,{"kinds":[KIND],"#p":[e["pubkey"]],"since":time.saturating_sub(300)}]),
+            )?;
+            let member = &mut route["members"][key];
+            member["state"] = json!("subscription requested");
+            if force {
+                member["failures"] = json!(0);
+                member["retryAt"] = json!(time + 60);
+            } else if old["state"] != "subscription requested" {
+                member["failures"] = json!(num(&old, "failures"));
+            }
+        }
+        put(R, &route, None)?;
+    }
+    Ok(())
+}
+fn acknowledge(route: &mut V, frame: &V) -> Res<()> {
+    if !frame[1].is_string() || !frame[2].is_boolean() {
+        return Ok(());
+    }
+    let delivery = json!(if frame[2] == true {
+        "accepted by relay"
+    } else {
+        "rejected by relay"
+    });
+    for (key, member) in route["members"].as_object_mut().ok_or("Invalid relay")? {
+        if member["lastReply"] == frame[1] {
+            member["delivery"] = delivery.clone();
+            change(E, key, |row| {
+                if row["lastReply"] == frame[1] && row["delivery"] != "accepted by relay" {
+                    row["delivery"] = delivery.clone();
+                }
+                Ok(())
+            })?;
+        }
+    }
+    Ok(())
+}
+fn relay(v: V) -> Res {
+    let socket = field(&v, "connectionId")?;
+    let Some(mut route) = rows(R, json!({"provider":socket}), 0)?
+        .into_iter()
+        .find(|r| r["socket"] == socket)
+    else {
+        return Ok(json!({}));
+    };
+    if v["type"] == "closed" {
+        route["socket"] = V::Null;
+        for member in route["members"]
+            .as_object_mut()
+            .ok_or("Invalid relay")?
+            .values_mut()
+        {
+            backoff(member, "waiting for reconnect", now());
+        }
+        put(R, &route, None)?;
         return Ok(json!({}));
     }
     if v["type"] != "message" {
         return Ok(json!({}));
     }
     let frame: V = serde_json::from_str(text(&v, "text")).map_err(|_| "Invalid message")?;
-    if matches!(frame[0].as_str(), Some("CLOSED" | "EOSE" | "OK")) {
-        let socket = field(&v, "connectionId")?;
-        for entry in rows(E, json!({"provider":socket}), 0)? {
-            if entry["socket"] != socket || entry["active"] != true {
-                continue;
-            }
-            if frame[0] == "OK" {
-                if frame[1].is_string() && entry["lastReply"] == frame[1] && frame[2].is_boolean() {
-                    change(E, field(&entry, "id")?, |row| {
-                        row["delivery"] = json!(if frame[2] == true {
-                            "accepted by relay"
-                        } else {
-                            "rejected by relay"
-                        });
-                        Ok(())
-                    })?;
-                }
-            } else if entry["id"] == frame[1] {
-                change(E, field(&entry, "id")?, |row| {
-                    if frame[0] == "CLOSED" {
-                        row["relayState"] = json!("subscription closed");
-                    } else if row["relayState"] == "subscription requested" {
-                        row["relayState"] = json!("subscribed");
-                    }
-                    Ok(())
-                })?;
-            }
+    if frame[0] == "OK" {
+        acknowledge(&mut route, &frame)?;
+        put(R, &route, None)?;
+        return Ok(json!({}));
+    }
+    let subscription = frame[1].as_str().ok_or("Unknown subscription")?;
+    let member = &mut route["members"][subscription];
+    if !live(member) {
+        return Err("Inactive subscription");
+    }
+    if frame[0] == "CLOSED" || frame[0] == "EOSE" {
+        if frame[0] == "CLOSED" {
+            backoff(member, "subscription closed", now());
+        } else {
+            member["state"] = json!("subscribed");
+            member["failures"] = json!(0);
+            member["retryAt"] = V::Null;
         }
+        put(R, &route, None)?;
         return Ok(json!({}));
     }
     if frame[0] != "EVENT" {
         return Ok(json!({}));
     }
-    let e = active(frame[1].as_str().ok_or("Unknown subscription")?)?;
+    let mut e = active(subscription)?;
+    e["ingress"] = route["wallet"].clone();
+    if !e["schedule"].is_string() || !urls(&e).contains(&text(&route, "wallet")) {
+        return Err("Inactive subscription");
+    }
     if e["signerId"].is_string() {
         signing_identity(&e)?;
     }
     let event = &frame[2];
-    if field(&v, "connectionId")? != field(&e, "socket")?
-        || event["kind"] != KIND
+    if event["kind"] != KIND
         || num(event, "created_at").abs_diff(now()) > 300
         || !event["tags"]
             .as_array()
@@ -991,6 +1342,14 @@ fn relay(v: V) -> Res {
     let peer = field(event, "pubkey")?;
     if e["peer"].is_string() && e["peer"] != peer {
         return Err("Unpaired client");
+    }
+    if e["peer"].is_null() && (!e["secret"].is_string() || num(&e, "until") <= now()) {
+        return Err("No active invitation");
+    }
+    // A malformed ciphertext can trap a host call and drop its socket.
+    // Block the signed envelope first so it cannot poison every reconnect.
+    if !claim(field(event, "id")?, &e)? {
+        return Ok(json!({"duplicate":true}));
     }
     let data = nip::DecryptInput {
         private_key: field(&e, "privateKey")?.into(),
@@ -1011,19 +1370,63 @@ fn relay(v: V) -> Res {
     {
         return Err("Unpaired client");
     }
-    let event_id = field(event, "id")?;
-    tx(|t| {
-        if h::storage_get(&h::StorageGetRequest {
-            table: "inbox".into(),
-            id: event_id.into(),
-            tx_id: Some(t.into()),
-        })
-        .data_json
-        .is_some()
-        {
-            return Err("Duplicate request");
-        }
-        put("inbox", &json!({"id":event_id,"parent":e["id"]}), Some(t))
-    })?;
     incoming(&e, peer, &request)
+}
+
+#[test]
+fn legacy_and_ordered_relays_use_only_owner_destinations() {
+    let mut entry = json!({"id":"owner","relay":"wss://legacy.test/","secret":"stale","permissions":["sign_event:1"]});
+    assert_eq!(urls(&entry), ["wss://legacy.test/"]);
+    select_relays(
+        &mut entry,
+        &json!({"relays":["wss://ONE.test","wss://two.test"]}),
+    )
+    .unwrap();
+    assert_eq!(urls(&entry), ["wss://one.test/", "wss://two.test/"]);
+    assert!(entry["secret"].is_null());
+    let uri = format!(
+        "nostrconnect://{}?secret=fixture&relay=wss%3A%2F%2Ftwo.test&perms=sign_event:1",
+        "ab".repeat(32)
+    );
+    assert!(parse_invitation(&entry, &uri).is_ok());
+    assert!(parse_invitation(&entry, &uri.replace("two.test", "legacy.test")).is_err());
+    for bad in [
+        json!([]),
+        json!(["wss://one.test", null]),
+        json!(["wss://one.test", "wss://ONE.test/"]),
+        json!([
+            "wss://a.test",
+            "wss://b.test",
+            "wss://c.test",
+            "wss://d.test",
+            "wss://e.test"
+        ]),
+        json!(["ws://one.test"]),
+        json!(["wss://username@one.test"]),
+        json!(["wss://one.test/?auth=unsafe"]),
+        json!(["wss://one.test/#fragment"]),
+    ] {
+        assert!(select_relays(&mut entry, &json!({"relays":bad})).is_err());
+    }
+}
+
+#[test]
+fn health_fails_over_without_leaking_other_subscriptions() {
+    let entry = json!({"id":"a","schedule":"internal","privateKey":"hidden","relays":["wss://a.test/","wss://b.test/"]});
+    let mut routes = [
+        json!({"wallet":"wss://a.test/","members":{"a":{"state":"subscribed"},"b":{"state":"other"}}}),
+        json!({"wallet":"wss://b.test/","socket":"transport","members":{"a":{"state":"subscribed"}}}),
+    ];
+    let healthy = connection_view(entry.clone(), &routes);
+    assert_eq!(healthy["preferred"], "wss://a.test/");
+    let m = &mut routes[0]["members"]["a"];
+    for delay in [60, 120, 240, 480, 900, 900] {
+        backoff(m, "waiting for reconnect", 100);
+        assert_eq!(m["retryAt"], 100 + delay);
+    }
+    let backup = connection_view(entry, &routes);
+    assert_eq!(backup["preferred"], "wss://b.test/");
+    for secret in ["internal", "hidden", "other", "transport"] {
+        assert!(!backup.to_string().contains(secret));
+    }
 }
