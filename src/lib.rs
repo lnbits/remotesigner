@@ -26,15 +26,6 @@ fn num(v: &V, k: &str) -> u64 {
         .or_else(|| text(v, k).parse().ok())
         .unwrap_or_default()
 }
-#[cfg(test)]
-fn bounded(v: &V, k: &str, max: u64) -> Res<u64> {
-    let n = num(v, k);
-    if n == 0 || n > max {
-        Err("Amount out of range")
-    } else {
-        Ok(n)
-    }
-}
 fn tx<T>(f: impl FnOnce(&str) -> Res<T>) -> Res<T> {
     let t = h::storage_start_transaction();
     match f(&t.tx_id) {
@@ -61,7 +52,7 @@ fn get(table: &str, key: &str, t: Option<&str>) -> Res {
     decode(&serde_json::from_str(&r.data_json.ok_or("Not found")?).map_err(|_| "Invalid row")?)
 }
 fn put(table: &str, v: &V, t: Option<&str>) -> Res<()> {
-    let row = json!({"id":field(v,"id")?,"wallet":text(v,"wallet"),"parent":text(v,"parent"),"provider":text(v,"provider"),"data_json":v.to_string()});
+    let row = json!({"id":field(v,"id")?,"wallet":text(v,"wallet"),"parent":text(v,"parent"),"provider":text(v,"socket"),"data_json":v.to_string()});
     if !h::storage_set(&h::StorageSetRequest {
         table: table.into(),
         data_json: row.to_string(),
@@ -89,7 +80,7 @@ fn rows(table: &str, filter: V, offset: u32) -> Res<Vec<V>> {
         search_fields: vec![],
         sort_by: "id".into(),
         descending: false,
-        limit: 100,
+        limit: 8,
         offset,
         tx_id: None,
     });
@@ -104,6 +95,7 @@ fn owner_view(mut v: V) -> V {
         "secret",
         "wrapped",
         "response",
+        "posts",
         "socket",
         "schedule",
         "access",
@@ -128,13 +120,27 @@ fn dashboard(v: V) -> Res {
         .into_iter()
         .map(owner_view)
         .collect();
-    let orders: Vec<_> = rows(O, json!({}), offset)?
+    let filter = if text(&v, "identity").is_empty() {
+        json!({})
+    } else {
+        json!({"parent":field(&v,"identity")?})
+    };
+    let time = now();
+    let orders: Vec<_> = rows(O, filter, offset)?
         .into_iter()
-        .map(owner_view)
+        .map(|mut o| {
+            if o["status"] == "awaiting approval" && time.saturating_sub(num(&o, "created")) > 300 {
+                o["status"] = json!("expired");
+            }
+            owner_view(o)
+        })
         .collect();
     Ok(json!({"entries":entries,"orders":orders,"wallets":wallet_list()}))
 }
 fn manage(v: V) -> Res {
+    if text(&v, "description").len() > 2000 {
+        return Err("Description too long");
+    }
     match text(&v, "action") {
         "create" => {
             let origin = field(&v, "origin")?;
@@ -163,6 +169,7 @@ fn manage(v: V) -> Res {
                 if !e["privateKey"].is_string() {
                     return Err("Identity retired");
                 }
+                e["secret"] = V::Null;
                 e["active"] = json!(e["active"] != true);
                 Ok(())
             })?;
@@ -181,33 +188,6 @@ fn active(key: &str) -> Res {
         return Err("Disabled");
     }
     Ok(e)
-}
-#[cfg(test)]
-fn public(e: &V) -> V {
-    let mut out = json!({});
-    for k in [
-        "title",
-        "description",
-        "amount",
-        "currency",
-        "tags",
-        "limit",
-        "price",
-        "remaining",
-        "stage",
-        "starts",
-        "location",
-        "pubkey",
-        "publicTasks",
-        "publicAssign",
-        "publicDelete",
-        "variable",
-    ] {
-        if !e[k].is_null() {
-            out[k] = e[k].clone()
-        }
-    }
-    out
 }
 struct Port;
 fn run(raw: String, f: fn(V) -> Res, lnurl: bool) -> String {
@@ -237,23 +217,23 @@ impl Guest for Port {
 }
 export!(Port);
 #[test]
-fn public_data_omits_keys() {
-    let row = json!({"title":"shop","secret":"redact","k1":"redact","wallet":"redact","access":"redact","privateKey":"redact"});
-    assert_eq!(public(&row), json!({"title":"shop"}));
+fn management_view_excludes_signing_material_and_invitations() {
+    let row = json!({"title":"signer","secret":"redact","privateKey":"redact","wrapped":"redact","response":{"result":"redact"},"socket":"redact","posts":[1]});
+    assert_eq!(owner_view(row), json!({"title":"signer"}));
 }
 #[test]
-fn rejects_bad_amounts() {
-    for x in [
-        json!({"n":-1}),
-        json!({"n":0}),
-        json!({"n":"NaN"}),
-        json!({"n":101}),
+fn imported_keys_reject_delegated_encryption() {
+    let mut row = json!({"locked":true});
+    for method in [
+        "nip04_encrypt",
+        "nip04_decrypt",
+        "nip44_encrypt",
+        "nip44_decrypt",
     ] {
-        assert!(bounded(&x, "n", 100).is_err())
+        assert!(policy(&mut row, &json!({"permissions":method})).is_err());
     }
-    assert_eq!(bounded(&json!({"n":"100"}), "n", 100), Ok(100));
+    assert!(policy(&mut row, &json!({"permissions":"sign_event:1","daily":-1})).is_err());
 }
-
 const KIND: u64 = 24133;
 fn configure(e: &mut V, v: &V) -> Res<()> {
     identity(e, v)?;
@@ -329,6 +309,8 @@ fn policy(e: &mut V, v: &V) -> Res<()> {
     if v["auto"] == true && list.contains(&"sign_event") {
         return Err("Specify allowed kinds for automatic signing");
     }
+    // An invitation must never survive a change of authority.
+    e["secret"] = V::Null;
     e["permissions"] = json!(list);
     e["auto"] = json!(v["auto"] == true);
     for key in ["expires", "daily"] {
@@ -354,11 +336,13 @@ fn alive(e: &V, time: u64) -> bool {
     e["active"] == true && (num(e, "expires") == 0 || num(e, "expires") > time)
 }
 fn unsigned(e: &V, v: &V) -> Res {
-    let raw = v["params"][0].as_str().ok_or("Missing event")?;
-    if raw.len() > 32000 {
-        return Err("Event too large");
-    }
-    let event: V = serde_json::from_str(raw).map_err(|_| "Invalid event")?;
+    let event: V = match &v["params"][0] {
+        V::String(raw) if raw.len() <= 16384 => {
+            serde_json::from_str(raw).map_err(|_| "Invalid event")?
+        }
+        obj @ V::Object(_) if obj.to_string().len() <= 16384 => obj.clone(),
+        _ => return Err("Missing or oversized event"),
+    };
     let kind = event["kind"]
         .as_u64()
         .filter(|k| *k <= 65535)
@@ -470,7 +454,7 @@ fn dispatch(e: &V, peer: &str, v: &V, request: &str) -> Res<Option<String>> {
                     row["posts"] = json!(posts);
                     put(E, &row, Some(t))?;
                 }
-                let o = json!({"id":order_id,"parent":e["id"],"client":peer,"generation":e["generation"],"request":request,"created":now(),"event":event,"status":"awaiting approval"});
+                let o = json!({"id":order_id,"parent":e["id"],"signer":e["signer"],"title":e["title"],"locked":e["locked"]==true,"client":peer,"generation":e["generation"],"request":request,"created":now(),"event":event,"status":"awaiting approval"});
                 put(O, &o, Some(t))?;
                 Ok(o)
             })?;
@@ -574,17 +558,89 @@ fn decide(e: &V, o: &V, approve: bool, v: &V) -> Res {
     })?;
     Ok(response)
 }
+
+fn parse_invitation(e: &V, uri: &str) -> Res<(String, String)> {
+    let url = url::Url::parse(uri).map_err(|_| "Invalid connection URI")?;
+    let peer = url.host_str().ok_or("Missing public key")?;
+    if url.scheme() != "nostrconnect"
+        || !valid_peer(peer)
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.port().is_some()
+        || url.fragment().is_some()
+        || !url.path().is_empty()
+    {
+        return Err("Invalid connection URI");
+    }
+    let mut matched = false;
+    let mut secret = None;
+    for (name, value) in url.query_pairs() {
+        match name.as_ref() {
+            "relay" => {
+                matched |= url::Url::parse(&value).is_ok_and(|r| r.as_str() == text(e, "relay"))
+            }
+            "secret" => {
+                if value.is_empty() || secret.is_some() || value.len() > 256 {
+                    return Err("Invalid pairing secret");
+                }
+                secret = Some(value.into_owned())
+            }
+            "perms"
+                if value
+                    .split(',')
+                    .map(str::trim)
+                    .any(|p| !p.is_empty() && !permits(e, p)) =>
+            {
+                return Err("Request exceeds policy");
+            }
+            _ => {}
+        }
+    }
+    if !matched {
+        return Err("Client must support the configured relay");
+    }
+    Ok((peer.to_lowercase(), secret.ok_or("Missing pairing secret")?))
+}
+#[test]
+fn client_cannot_override_relay_or_policy() {
+    let e = json!({"relay":"wss://relay.example.com/","permissions":["sign_event:1"]});
+    let uri = format!(
+        "nostrconnect://{}?secret=fixture&relay=wss%3A%2F%2Frelay.example.com&perms=sign_event:1",
+        "ab".repeat(32)
+    );
+    assert!(parse_invitation(&e, &uri).is_ok());
+    assert!(parse_invitation(&e, &uri.replace("relay.example", "unapproved.example")).is_err());
+    assert!(parse_invitation(&e, &uri.replace("sign_event:1", "sign_event:2")).is_err());
+    assert!(parse_invitation(&e, &format!("{uri}&secret=second")).is_err());
+}
 fn admin(v: V) -> Res {
     let key = field(&v, "id")?;
     let e = active(key)?;
     match field(&v, "action")? {
         "connect" => Ok(owner_view(connect(&e)?)),
+        "pair" => {
+            if e["peer"].is_string() || !alive(&e, now()) {
+                return Err("Revoke the current client first");
+            }
+            let (peer, secret) = parse_invitation(&e, field(&v, "uri")?)?;
+            let connected = connect(&e)?;
+            let paired = change(E, key, |row| {
+                if row["peer"].is_string() || connected["socket"] != row["socket"] {
+                    return Err("Client changed");
+                }
+                row["peer"] = json!(peer);
+                row["secret"] = V::Null;
+                Ok(())
+            })?;
+            reply(&paired, &peer, json!({"id":id(),"result":secret}))?;
+            Ok(owner_view(paired))
+        }
         "policy" => Ok(owner_view(change(E, key, |row| policy(row, &v))?)),
         "invite" => {
             if !e["peer"].is_null() {
                 return Err("Revoke the current client first");
             }
-            let secret = id();
+            let secret = format!("{}{}", id(), id());
             change(E, key, |row| {
                 row["secret"] = json!(secret);
                 row["until"] = json!(now() + 600);
@@ -603,6 +659,7 @@ fn admin(v: V) -> Res {
                 row["secret"] = V::Null;
                 row["generation"] = json!(id());
                 if retired {
+                    row["retired"] = json!(true);
                     row["privateKey"] = V::Null;
                     row["wrapped"] = V::Null;
                     row["active"] = json!(false);
@@ -622,6 +679,8 @@ fn admin(v: V) -> Res {
                     || o["generation"] != e["generation"]
                     || o["client"] != e["peer"]
                     || !alive(&e, now())
+                    || (o["status"] == "approved"
+                        && !permits(&e, &format!("sign_event:{}", o["event"]["kind"])))
                     || !o["response"].is_object()
                 {
                     return Err("Unavailable response");
@@ -638,12 +697,13 @@ fn admin(v: V) -> Res {
 }
 #[test]
 fn kind_scopes_are_exact() {
-    let mut e = json!({});
+    let mut e = json!({"secret":"unused"});
     policy(
         &mut e,
         &json!({"permissions":"get_public_key,sign_event:1"}),
     )
     .unwrap();
+    assert!(e["secret"].is_null());
     assert!(permits(&e, "sign_event:1"));
     assert!(!permits(&e, "sign_event:10"));
     assert!(!permits(&e, "nip44_decrypt"));
@@ -655,7 +715,10 @@ fn rejects_malformed_events_and_unsafe_automatic_unlock() {
     let mut e = json!({"locked":true,"permissions":["sign_event:1"]});
     assert!(policy(&mut e, &json!({"auto":true})).is_err());
     assert!(unsigned(&e, &json!({"params":["{}"]})).is_err());
-    let event = json!({"content":"test","created_at":100,"kind":1,"tags":[],"sig":"forged"});
+    let mut event = json!({"content":"test","created_at":100,"kind":1,"tags":[]});
+    assert_eq!(unsigned(&e, &json!({"params":[event]})).unwrap(), event);
+    event["sig"] = json!("forged");
+    assert!(unsigned(&e, &json!({"params":[event]})).is_err());
     assert!(unsigned(&e, &json!({"params":[event.to_string()]})).is_err());
 }
 #[test]
@@ -717,6 +780,7 @@ fn maintain(v: V) -> Res {
 }
 fn disconnect(e: &V) -> Res {
     let saved = change(E, field(e, "id")?, |row| {
+        row["relayState"] = json!("disconnected");
         row["schedule"] = V::Null;
         row["socket"] = V::Null;
         Ok(())
@@ -761,7 +825,7 @@ fn subscribe(e: &V, force: bool) -> Res {
         url: field(e, "relay")?.into(),
         name: Some(key.into()),
     });
-    if !force && e["socket"] == c.connection_id {
+    if !force && e["socket"] == c.connection_id && e["relayState"] != "subscription closed" {
         return Ok(e.clone());
     }
     let mut current = e.clone();
@@ -772,6 +836,7 @@ fn subscribe(e: &V, force: bool) -> Res {
     )?;
     change(E, key, |entry| {
         entry["socket"] = current["socket"].clone();
+        entry["relayState"] = json!("subscription requested");
         Ok(())
     })
 }
@@ -781,24 +846,26 @@ fn reply(e: &V, peer: &str, data: V) -> Res<()> {
         public_key: peer.into(),
         plaintext: data.to_string(),
     };
-    let content = if KIND == 4 {
-        nip::nip04_encrypt(&msg)
-    } else {
-        nip::nip44_encrypt(&msg)
-    };
+    let content = nip::nip44_encrypt(&msg);
     let event = sign(
         e,
         json!({"created_at":now(),"kind":KIND,"content":content.ciphertext,"tags":[["p",peer]]}),
     )?;
+    change(E, field(e, "id")?, |row| {
+        row["lastReply"] = event["id"].clone();
+        row["delivery"] = json!("unconfirmed");
+        Ok(())
+    })?;
     send(e, json!(["EVENT", event]))
 }
 fn relay(v: V) -> Res {
     if v["type"] == "closed" {
         let socket = field(&v, "connectionId")?;
-        for entry in rows(E, json!({}), 0)? {
+        for entry in rows(E, json!({"provider":socket}), 0)? {
             if entry["socket"] == socket {
                 change(E, field(&entry, "id")?, |row| {
                     row["socket"] = V::Null;
+                    row["relayState"] = json!("waiting for reconnect");
                     Ok(())
                 })?;
                 break;
@@ -810,6 +877,36 @@ fn relay(v: V) -> Res {
         return Ok(json!({}));
     }
     let frame: V = serde_json::from_str(text(&v, "text")).map_err(|_| "Invalid message")?;
+    if matches!(frame[0].as_str(), Some("CLOSED" | "EOSE" | "OK")) {
+        let socket = field(&v, "connectionId")?;
+        for entry in rows(E, json!({"provider":socket}), 0)? {
+            if entry["socket"] != socket || entry["active"] != true {
+                continue;
+            }
+            if frame[0] == "OK" {
+                if frame[1].is_string() && entry["lastReply"] == frame[1] && frame[2].is_boolean() {
+                    change(E, field(&entry, "id")?, |row| {
+                        row["delivery"] = json!(if frame[2] == true {
+                            "accepted by relay"
+                        } else {
+                            "rejected by relay"
+                        });
+                        Ok(())
+                    })?;
+                }
+            } else if entry["id"] == frame[1] {
+                change(E, field(&entry, "id")?, |row| {
+                    if frame[0] == "CLOSED" {
+                        row["relayState"] = json!("subscription closed");
+                    } else if row["relayState"] == "subscription requested" {
+                        row["relayState"] = json!("subscribed");
+                    }
+                    Ok(())
+                })?;
+            }
+        }
+        return Ok(json!({}));
+    }
     if frame[0] != "EVENT" {
         return Ok(json!({}));
     }
@@ -829,7 +926,7 @@ fn relay(v: V) -> Res {
         return Err("Untrusted message");
     }
     let peer = field(event, "pubkey")?;
-    if KIND == 24133 && e["peer"].is_string() && e["peer"] != peer {
+    if e["peer"].is_string() && e["peer"] != peer {
         return Err("Unpaired client");
     }
     let data = nip::DecryptInput {
@@ -837,12 +934,20 @@ fn relay(v: V) -> Res {
         public_key: peer.into(),
         ciphertext: event["content"].as_str().ok_or("Invalid content")?.into(),
     };
-    let value = if KIND == 4 || data.ciphertext.contains("?iv=") {
+    let value = if data.ciphertext.contains("?iv=") {
         nip::nip04_decrypt(&data)
     } else {
         nip::nip44_decrypt(&data)
     };
     let request: V = serde_json::from_str(&value.plaintext).map_err(|_| "Invalid request")?;
+    if e["peer"].is_null()
+        && (request["method"] != "connect"
+            || !e["secret"].is_string()
+            || request["params"][1] != e["secret"]
+            || num(&e, "until") <= now())
+    {
+        return Err("Unpaired client");
+    }
     let event_id = field(event, "id")?;
     tx(|t| {
         if h::storage_get(&h::StorageGetRequest {

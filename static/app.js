@@ -1,12 +1,10 @@
 'use strict'
 const { h, ref, createApp } = Vue
 const { call, followTheme } = window.portBridge
-const { app, title, fields, customer, notice } = {
-  app: 'remotesigner',
+const { title, fields, notice } = {
   title: 'Remote Signer',
   fields:
     'title description peer relay:url importKey:password unlock:password permissions:text:get_public_key,sign_event:1 daily:number:0 expires:number:0 auto:checkbox',
-  customer: '',
   notice:
     'Admin only. Use disposable test keys. Leave client blank to create a single-use invitation. Imported signing keys need a separate Nostr wrapping key for every approval.',
 }
@@ -17,9 +15,6 @@ const page = ref({}),
   result = ref(null)
 const view = ref('loading'),
   offset = ref(0)
-let key, timer
-const url = (id) => origin + '/ext/' + app + '/p/' + id
-const api = (route) => origin + '/api/v1/ext/' + app + route
 const card = (...children) => h('section', children)
 const note = (text) => h('p', text)
 const detail = (x) => h('pre', JSON.stringify(x, null, 2))
@@ -27,8 +22,6 @@ const qr = (value) =>
   h('div', { class: 'qr' }, [
     h(QrcodeVue.default, { value, size: 228, level: 'M' }),
   ])
-const link = (href, label = href) =>
-  h('a', { href, target: '_blank', rel: 'noreferrer noopener' }, label)
 async function run(fn) {
   if (busy.value) return
   busy.value = true
@@ -56,6 +49,7 @@ const labels = {
   auto: 'Automatically sign explicitly allowed kinds',
   relay: 'Public relay (wss://)',
   peer: 'Optional client public key (hex)',
+  uri: 'Private nostrconnect:// URI',
 }
 function form(spec, submit, handler, initial = {}) {
   const inputs = spec
@@ -64,47 +58,18 @@ function form(spec, submit, handler, initial = {}) {
     .map((item) => {
       const [name, kind = 'text', ...parts] = item.split(':')
       const fallback = parts.join(':')
-      const options =
-        kind === 'wallet'
-          ? page.value.wallets.map((w) => [w.id, w.name + ' · ' + w.type])
-          : name === 'stage'
-            ? ['todo', 'doing', 'done'].map((t) => [t, t])
-            : name === 'tag'
-              ? (page.value.tags || []).map((t) => [t, t])
-              : null
       const props = {
         name,
         type: kind,
         autocomplete: 'off',
         required:
           kind !== 'checkbox' &&
-          ![
-            'peer',
-            'unlock',
-            'importKey',
-            'words',
-            'description',
-            'comment',
-            'password',
-            'notes',
-            'assignee',
-            'email',
-            'location',
-            'starts',
-          ].includes(name),
+          !['peer', 'unlock', 'importKey', 'description'].includes(name),
         value: initial[name] ?? fallback,
       }
       if (kind === 'checkbox') props.checked = initial[name] === true
       if (kind === 'number') props.min = 0
-      const input = options
-        ? h(
-            'select',
-            { name, required: true },
-            options.map(([id, text]) =>
-              h('option', { value: id, selected: initial[name] === id }, text),
-            ),
-          )
-        : h('input', props)
+      const input = h('input', props)
       return h('label', [
         labels[name] || name[0].toUpperCase() + name.slice(1),
         input,
@@ -139,8 +104,19 @@ function form(spec, submit, handler, initial = {}) {
     [...inputs, h('button', { type: 'button', disabled: busy.value }, submit)],
   )
 }
+const identity = ref('')
+function filterRequests(id) {
+  identity.value = id
+  offset.value = 0
+  return reload()
+}
 async function reload() {
-  page.value = await call('/dashboard?offset=' + offset.value)
+  page.value = await call(
+    '/dashboard?offset=' +
+      offset.value +
+      '&identity=' +
+      encodeURIComponent(identity.value),
+  )
 }
 async function action(data) {
   const res = await call('/manage', 'POST', data)
@@ -156,7 +132,10 @@ function entry(e) {
     note(e.description),
     note(e.active ? 'Active' : 'Paused'),
     note('Identity · ' + e.signer),
+    button('Show requests for this identity', () => filterRequests(e.id)),
     note('Relay · ' + e.relay),
+    note(e.relayState || 'Disconnected'),
+    e.delivery && note('Latest reply · ' + e.delivery),
     note(e.peer ? 'Client · ' + e.peer : 'No client paired'),
     e.active && [
       button('Pause', () => change('toggle')),
@@ -164,7 +143,13 @@ function entry(e) {
       button('Disconnect', () => change('disconnect')),
       e.peer
         ? button('Revoke client', () => change('revoke'))
-        : button('Invite client', () => change('invite')),
+        : [
+            button('Invite client', () => change('invite')),
+            h('details', [
+              h('summary', 'Pair with client URI'),
+              form('uri:password', 'Pair', (data) => change('pair', data)),
+            ]),
+          ],
       h('details', [
         h('summary', 'Signing policy'),
         form(
@@ -184,20 +169,25 @@ function entry(e) {
         button('Erase keys', () => change('retire')),
       ]),
     ],
-    !e.active && button('Resume', () => change('toggle')),
+    e.retired && note('Retired'),
+    !e.active && !e.retired && button('Resume', () => change('toggle')),
   )
 }
 function record(o) {
   const change = (name, data = {}) =>
     action({ action: name, id: o.parent, order: o.id, ...data })
-  const e = page.value.entries.find((x) => x.id === o.parent)
   return card(
     h('strong', o.status),
-    note(o.client),
+    note('Identity · ' + o.title + ' · ' + o.signer),
+    note('Client · ' + o.client),
+    o.status === 'awaiting approval' &&
+      note(
+        'Approve by ' + new Date((o.created + 300) * 1000).toLocaleTimeString(),
+      ),
     note(o.request),
     detail(o.event),
     o.status === 'awaiting approval' && [
-      e?.locked
+      o.locked
         ? form('unlock:password', 'Approve signature', (data) =>
             change('approve', data),
           )
@@ -214,12 +204,12 @@ function owner() {
     button('Refresh', reload),
     offset.value > 0 &&
       button('Previous', () => {
-        offset.value -= 100
+        offset.value -= 8
         return reload()
       }),
-    Math.max(entries.length, orders.length) === 100 &&
+    Math.max(entries.length, orders.length) === 8 &&
       button('Next', () => {
-        offset.value += 100
+        offset.value += 8
         return reload()
       }),
     result.value?.bunker &&
@@ -243,7 +233,11 @@ function owner() {
         ),
         ...entries.map(entry),
       ]),
-      h('div', [h('h2', 'Signing requests'), ...orders.map(record)]),
+      h('div', [
+        h('h2', 'Signing requests'),
+        identity.value && button('Show all requests', () => filterRequests('')),
+        ...orders.map(record),
+      ]),
     ]),
   ]
 }

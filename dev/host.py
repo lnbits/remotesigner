@@ -213,6 +213,12 @@ async def run_tests(base):
                         break
                 assert len(orders) == 1
                 assert orders[0]["status"] == "awaiting approval"
+                assert orders[0]["locked"]
+                assert orders[0]["signer"] == entry["signer"]
+                assert (await call("GET", "/dashboard?identity=" + entry["id"]))[
+                    "orders"
+                ] == orders
+                assert (await call("GET", "/dashboard?identity=other"))["orders"] == []
                 await call(
                     "POST",
                     "/manage",
@@ -284,6 +290,21 @@ async def run_tests(base):
                 assert (
                     await rpc(dict(id="pubkey", method="get_public_key", params=[]))
                 )["result"] == entry["signer"]
+                await call("POST", "/manage", dict(action="revoke", id=entry["id"]))
+                uri = f"nostrconnect://{data['peer']}?secret=client-test&relay=wss%3A%2F%2Frelay.example.com&perms=sign_event:1"
+                await call(
+                    "POST", "/manage", dict(action="pair", id=entry["id"], uri=uri)
+                )
+                msg = json.loads(
+                    await signer.nip44_decrypt(target, relay.sent[-1][1]["content"])
+                )
+                assert msg["result"] == "client-test"
+                assert (
+                    await api.post(
+                        url + "/manage",
+                        json=dict(action="pair", id=entry["id"], uri=uri),
+                    )
+                ).status_code == 400
                 state = json.dumps(await call("GET", "/dashboard"))
                 assert all(
                     x not in state
@@ -297,6 +318,21 @@ async def run_tests(base):
                     "extension:" + EXT, user["id"]
                 )
                 assert len(jobs.data) == 1
+                await relay.inbox.put(
+                    json.dumps(["OK", relay.sent[-1][1]["id"], False, "rejected"])
+                )
+                await relay.inbox.put(
+                    json.dumps(["CLOSED", entry["id"], "closed by fixture"])
+                )
+                for _ in range(50):
+                    channel = (await call("GET", "/dashboard"))["entries"][0]
+                    if channel.get("relayState") == "subscription closed":
+                        break
+                    await asyncio.sleep(0.1)
+                assert channel["relayState"] == "subscription closed"
+                assert channel["delivery"] == "rejected by relay"
+                await dispatch_wasm_schedule(jobs.data[0])
+                assert relay.sent[-1][0] == "REQ"
                 await outbound_websockets.stop(EXT)
                 old_count = len(relay.sent)
                 relay.close_code = None
@@ -306,6 +342,44 @@ async def run_tests(base):
                 assert not (
                     await get_scheduled_jobs_paginated("extension:" + EXT, user["id"])
                 ).data
+                original = entry
+                relay = Relay()
+                entry = await call(
+                    "POST",
+                    "/manage",
+                    dict(
+                        data,
+                        title="Delegated",
+                        auto=True,
+                        permissions="sign_event:1,nip44_encrypt,nip44_decrypt,nip04_encrypt,nip04_decrypt",
+                        daily=1,
+                        importKey="",
+                        unlock="",
+                    ),
+                )
+                target = nip.PublicKey.parse(entry["pubkey"])
+                await call("POST", "/manage", dict(action="connect", id=entry["id"]))
+                signed = await rpc(dict(req, id="auto", params=[unsigned]))
+                assert nip.Event.from_json(signed["result"]).verify()
+                assert "error" in await rpc(dict(req, id="post-limit"))
+                for kind_name in ["nip04", "nip44"]:
+                    enc = await rpc(
+                        dict(
+                            id="encrypt" + kind_name,
+                            method=kind_name + "_encrypt",
+                            params=[data["peer"], "message"],
+                        )
+                    )
+                    dec = await rpc(
+                        dict(
+                            id="decrypt" + kind_name,
+                            method=kind_name + "_decrypt",
+                            params=[data["peer"], enc["result"]],
+                        )
+                    )
+                    assert dec["result"] == "message"
+                await call("POST", "/manage", dict(action="retire", id=entry["id"]))
+                entry = original
                 print(
                     "Verified simulated relay, encrypted requests and scheduled reconnection",
                     EXT,

@@ -76,8 +76,11 @@ async function management(frame) {
   await frame.locator('[name=daily]:visible').first().fill('3')
   await frame.getByRole('button', { name: 'Save policy' }).click()
   await frame.getByRole('button', { name: 'Refresh' }).click()
-  await frame.getByText('approved', { exact: true }).waitFor()
-  assert.equal(await frame.locator('[name=daily]:visible').first().inputValue(), '3')
+  await frame.getByText('approved', { exact: true }).first().waitFor()
+  assert.equal(
+    await frame.locator('[name=daily]:visible').first().inputValue(),
+    '3',
+  )
 }
 
 try {
