@@ -2,7 +2,7 @@
   "id": "remotesigner",
   "name": "Remote Signer",
   "short_description": "Run a NIP-46 bunker with per-client signing policies",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "min_lnbits_version": "1.8.0-rc1",
   "extension_type": "wasm",
   "admin_only": true,
@@ -49,11 +49,11 @@
     },
     {
       "id": "websocket.connect",
-      "description": "Connect to the configured public Nostr relay."
+      "description": "Connect to selected public Nostr relays."
     },
     {
       "id": "scheduler.user",
-      "description": "Restore the owner's named relay connection after disconnects or restart.",
+      "description": "Restore the owner's named relay connections after disconnects or restart.",
       "policies": [
         {
           "handler": "maintain",

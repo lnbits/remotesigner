@@ -1,10 +1,13 @@
 'use strict'
 const { h, ref, createApp } = Vue
 const { call, followTheme } = window.portBridge
+const relayFields = 'relay:url backup1:url backup2:url backup3:url'
 const { title, fields, notice } = {
   title: 'Remote Signer',
   fields:
-    'title description peer relay:url importKey:password unlock:password permissions:text:get_public_key,sign_event:1 daily:number:0 expires:number:0 auto:checkbox',
+    'title description peer ' +
+    relayFields +
+    ' importKey:password unlock:password permissions:text:get_public_key,sign_event:1 daily:number:0 expires:number:0 auto:checkbox',
   notice:
     'Admin only. Use disposable test keys. Leave client blank to create a single-use invitation. Imported signing keys need a separate Nostr wrapping key for every approval.',
 }
@@ -47,7 +50,10 @@ const labels = {
   expires: 'Expiry (Unix seconds, 0 for none)',
   daily: 'Posts per 24 hours (0 unlimited)',
   auto: 'Automatically sign explicitly allowed kinds',
-  relay: 'Public relay (wss://)',
+  relay: 'Primary relay (wss://)',
+  backup1: 'Second relay (optional)',
+  backup2: 'Third relay (optional)',
+  backup3: 'Fourth relay (optional)',
   peer: 'Optional client public key (hex)',
   uri: 'Private nostrconnect:// URI',
 }
@@ -64,9 +70,11 @@ function form(spec, submit, handler, initial = {}) {
         autocomplete: 'off',
         required:
           kind !== 'checkbox' &&
+          !name.startsWith('backup') &&
           !['peer', 'unlock', 'importKey', 'description'].includes(name),
         value: initial[name] ?? fallback,
       }
+      if (kind === 'url') props.list = 'relay-library'
       if (kind === 'checkbox') props.checked = initial[name] === true
       if (kind === 'number') props.min = 0
       const input = h('input', props)
@@ -94,10 +102,24 @@ function form(spec, submit, handler, initial = {}) {
                   ? field.valueAsNumber
                   : field.value
         }
+        if (Object.hasOwn(values, 'backup1')) {
+          values.relays = [
+            values.relay,
+            values.backup1,
+            values.backup2,
+            values.backup3,
+          ].filter(Boolean)
+          delete values.backup1
+          delete values.backup2
+          delete values.backup3
+        }
         run(async () => {
-          await handler(values)
-          for (const input of node.querySelectorAll('input[type=password]'))
-            input.value = ''
+          try {
+            await handler(values)
+          } finally {
+            for (const input of node.querySelectorAll('input[type=password]'))
+              input.value = ''
+          }
         })
       },
     },
@@ -119,6 +141,31 @@ async function reload() {
   )
 }
 async function action(data) {
+  if (data.importKey || data.unlock || data.uri) {
+    const { nonce, publicKey } = await call('/manage', 'POST', {
+      action: 'prepare',
+      operation: data.action,
+    })
+    const ephemeral = NostrTools.generateSecretKey()
+    try {
+      const shared = NostrTools.nip44.getConversationKey(ephemeral, publicKey)
+      try {
+        data = {
+          action: 'sealed',
+          nonce,
+          sender: NostrTools.getPublicKey(ephemeral),
+          ciphertext: NostrTools.nip44.encrypt(
+            JSON.stringify({ ...data, nonce }),
+            shared,
+          ),
+        }
+      } finally {
+        shared.fill(0)
+      }
+    } finally {
+      ephemeral.fill(0)
+    }
+  }
   const res = await call('/manage', 'POST', data)
   result.value = res
   await reload()
@@ -127,6 +174,12 @@ async function action(data) {
 function entry(e) {
   const change = (name, data = {}) =>
     action({ action: name, id: e.id, ...data })
+  const selected = {
+    relay: e.relay,
+    backup1: e.relays?.[1],
+    backup2: e.relays?.[2],
+    backup3: e.relays?.[3],
+  }
   return card(
     h('h2', e.title),
     note(e.description),
@@ -137,8 +190,21 @@ function entry(e) {
         'Additional connection · Requires the original identity to be active',
       ),
     button('Show requests for this connection', () => filterRequests(e.id)),
-    note('Relay · ' + e.relay),
-    note(e.relayState || 'Disconnected'),
+    h(
+      'ol',
+      { class: 'relays' },
+      (e.health || []).map((r) =>
+        h('li', { key: r.url }, [
+          h('strong', r.url === e.preferred ? 'Preferred · ' + r.url : r.url),
+          note([r.state, r.delivery].filter(Boolean).join(' · ')),
+          r.failures > 0 &&
+            r.retryAt > 0 &&
+            note(
+              'Retry after ' + new Date(r.retryAt * 1000).toLocaleTimeString(),
+            ),
+        ]),
+      ),
+    ),
     e.delivery && note('Latest reply · ' + e.delivery),
     note(e.peer ? 'Client · ' + e.peer : 'No client paired'),
     e.active && [
@@ -149,12 +215,30 @@ function entry(e) {
             'Create an independent client policy and relay connection using this signing key. Pair the client from its own entry.',
           ),
           form(
-            'title description peer relay:url permissions:text:get_public_key,sign_event:1 daily:number:0 expires:number:0 auto:checkbox',
+            'title description peer ' +
+              relayFields +
+              ' permissions:text:get_public_key,sign_event:1 daily:number:0 expires:number:0 auto:checkbox',
             'Add connection',
             (data) => change('client', data),
-            { relay: e.relay },
+            selected,
           ),
         ]),
+      h('details', [
+        h('summary', 'Relay priority'),
+        e.connected
+          ? note('Disconnect before changing relays.')
+          : [
+              note(
+                'Enter up to four public WSS URLs in priority order. Saving cancels outstanding invitations. Reconnect after saving.',
+              ),
+              form(
+                relayFields,
+                'Save relays',
+                (data) => change('relays', data),
+                selected,
+              ),
+            ],
+      ]),
       button('Pause', () => change('toggle')),
       button('Connect', () => change('connect')),
       button('Disconnect', () => change('disconnect')),
@@ -233,8 +317,13 @@ function record(o) {
   )
 }
 function owner() {
-  const { entries, orders } = page.value
+  const { entries, orders, relays = [] } = page.value
   return [
+    h(
+      'datalist',
+      { id: 'relay-library' },
+      relays.map((r) => h('option', { value: r.url })),
+    ),
     button('Refresh', reload),
     offset.value > 0 &&
       button('Previous', () => {
@@ -262,6 +351,27 @@ function owner() {
             h('summary', 'New signer'),
             form(fields, 'Create', (v) =>
               action({ ...v, action: 'create', origin }),
+            ),
+          ]),
+        ),
+        card(
+          h('details', [
+            h('summary', 'Shared relays'),
+            note(
+              'Choose a saved URL in any relay field. Connections share one socket per address. Forgetting an idle URL keeps the saved signer settings.',
+            ),
+            form('relay:url', 'Remember relay', (v) =>
+              action({ ...v, action: 'remember' }),
+            ),
+            ...relays.map((r) =>
+              h('article', { key: r.id }, [
+                note(r.url),
+                r.connections
+                  ? note('Active connections · ' + r.connections)
+                  : button('Forget relay', () =>
+                      action({ action: 'forget', id: r.id }),
+                    ),
+              ]),
             ),
           ]),
         ),
