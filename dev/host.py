@@ -378,6 +378,61 @@ async def run_tests(base):
                         )
                     )
                     assert dec["result"] == "message"
+                assert entry["signer"] != entry["pubkey"]
+                assert json.loads(signed["result"])["pubkey"] == entry["signer"]
+                identity = entry
+                await call(
+                    "POST", "/manage", dict(action="disconnect", id=identity["id"])
+                )
+                peer = nip.Keys.generate()
+                signer = nip.NostrSigner.keys(peer)
+                connection = dict(
+                    action="client",
+                    title="Second application",
+                    peer=peer.public_key().to_hex(),
+                    relay="wss://relay.example.com",
+                    auto=True,
+                    permissions="sign_event:2",
+                    id=identity["id"],
+                )
+                assert (
+                    await api.post(
+                        url + "/manage", json=dict(connection, id=original["id"])
+                    )
+                ).status_code == 400
+                entry = await call("POST", "/manage", connection)
+                assert (
+                    entry["pubkey"] != identity["pubkey"]
+                    and entry["signer"] == identity["signer"]
+                )
+                assert entry["signerId"] == identity["id"]
+                assert (
+                    await api.post(
+                        url + "/manage", json=dict(connection, id=entry["id"])
+                    )
+                ).status_code == 400
+                target = nip.PublicKey.parse(entry["pubkey"])
+                relay = Relay()
+                await call("POST", "/manage", dict(action="connect", id=entry["id"]))
+                assert "error" in await rpc(dict(req, id="denied"))
+                second = await rpc(
+                    dict(req, id="auto", params=[dict(unsigned, kind=2)])
+                )
+                assert nip.Event.from_json(second["result"]).verify()
+                assert json.loads(second["result"])["pubkey"] == identity["signer"]
+                state = json.dumps(await call("GET", "/dashboard"))
+                assert all(
+                    x not in state for x in ["signingKey", "privateKey", "wrapped"]
+                )
+                await call("POST", "/manage", dict(action="retire", id=identity["id"]))
+                assert (
+                    await api.post(
+                        url + "/manage", json=dict(action="connect", id=entry["id"])
+                    )
+                ).status_code == 400
+                print(
+                    "Verified independent signing grants, distinct transport keys and parent retirement"
+                )
                 await call("POST", "/manage", dict(action="retire", id=entry["id"]))
                 entry = original
                 print(

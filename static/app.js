@@ -130,14 +130,31 @@ function entry(e) {
   return card(
     h('h2', e.title),
     note(e.description),
-    note(e.active ? 'Active' : 'Paused'),
+    note(e.retired ? 'Retired' : e.active ? 'Active' : 'Paused'),
     note('Identity · ' + e.signer),
-    button('Show requests for this identity', () => filterRequests(e.id)),
+    e.signerId &&
+      note(
+        'Additional connection · Requires the original identity to be active',
+      ),
+    button('Show requests for this connection', () => filterRequests(e.id)),
     note('Relay · ' + e.relay),
     note(e.relayState || 'Disconnected'),
     e.delivery && note('Latest reply · ' + e.delivery),
     note(e.peer ? 'Client · ' + e.peer : 'No client paired'),
     e.active && [
+      !e.signerId &&
+        h('details', [
+          h('summary', 'Add client connection'),
+          note(
+            'Create an independent client policy and relay connection using this signing key. Pair the client from its own entry.',
+          ),
+          form(
+            'title description peer relay:url permissions:text:get_public_key,sign_event:1 daily:number:0 expires:number:0 auto:checkbox',
+            'Add connection',
+            (data) => change('client', data),
+            { relay: e.relay },
+          ),
+        ]),
       button('Pause', () => change('toggle')),
       button('Connect', () => change('connect')),
       button('Disconnect', () => change('disconnect')),
@@ -164,12 +181,16 @@ function entry(e) {
         form('title description', 'Save', (data) => change('edit', data), e),
       ]),
       h('details', [
-        h('summary', 'Retire identity'),
-        note('This permanently deletes the stored keys.'),
+        h('summary', e.signerId ? 'Retire connection' : 'Retire identity'),
+        note(
+          e.signerId
+            ? 'This erases this connection’s transport key.'
+            : 'This permanently deletes the stored keys and blocks every linked connection.',
+        ),
         button('Erase keys', () => change('retire')),
       ]),
     ],
-    e.retired && note('Retired'),
+
     !e.active && !e.retired && button('Resume', () => change('toggle')),
   )
 }

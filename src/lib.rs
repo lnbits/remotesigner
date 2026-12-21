@@ -104,6 +104,7 @@ fn owner_view(mut v: V) -> V {
         "k1",
         "k2",
         "privateKey",
+        "signingKey",
         "password",
         "token",
         "otp",
@@ -218,7 +219,7 @@ impl Guest for Port {
 export!(Port);
 #[test]
 fn management_view_excludes_signing_material_and_invitations() {
-    let row = json!({"title":"signer","secret":"redact","privateKey":"redact","wrapped":"redact","response":{"result":"redact"},"socket":"redact","posts":[1]});
+    let row = json!({"title":"signer","secret":"redact","privateKey":"redact","signingKey":"redact","wrapped":"redact","response":{"result":"redact"},"socket":"redact","posts":[1]});
     assert_eq!(owner_view(row), json!({"title":"signer"}));
 }
 #[test]
@@ -237,7 +238,6 @@ fn imported_keys_reject_delegated_encryption() {
 const KIND: u64 = 24133;
 fn configure(e: &mut V, v: &V) -> Res<()> {
     identity(e, v)?;
-    e["signer"] = e["pubkey"].clone();
     if let Some(private) = v["importKey"].as_str().filter(|s| !s.is_empty()) {
         let wrapping = field(v, "unlock")?;
         let key = nip::get_public_key(&nip::Secret {
@@ -261,7 +261,16 @@ fn configure(e: &mut V, v: &V) -> Res<()> {
             .ciphertext
         );
         e["locked"] = json!(true);
+    } else {
+        // Never allow an application decrypt grant to operate on the
+        // NIP-46 transport key, even for an online signing identity.
+        let keys = nip::generate_keypair();
+        e["signer"] = json!(keys.public_key);
+        e["signingKey"] = json!(keys.private_key);
     }
+    configure_client(e, v)
+}
+fn configure_client(e: &mut V, v: &V) -> Res<()> {
     let peer = text(v, "peer");
     if !peer.is_empty() {
         if !valid_peer(peer) {
@@ -271,6 +280,32 @@ fn configure(e: &mut V, v: &V) -> Res<()> {
     }
     e["generation"] = json!(id());
     policy(e, v)
+}
+// A second connection has its own transport key, policy and request log.
+// It references the original identity in owner-scoped storage without
+// copying the private signing material to a second record.
+fn signing_identity(e: &V) -> Res {
+    let Some(parent) = e["signerId"].as_str() else {
+        return Ok(e.clone());
+    };
+    let root = active(parent)?;
+    if root["signerId"].is_string()
+        || root["signer"] != e["signer"]
+        || root["locked"] != e["locked"]
+    {
+        return Err("Signing identity unavailable");
+    }
+    Ok(root)
+}
+fn add_client(e: &V, v: &V) -> Res {
+    if e["signerId"].is_string() {
+        return Err("Select the original identity");
+    }
+    let mut client = json!({"id":id(),"origin":e["origin"],"title":field(v,"title")?,"description":text(v,"description"),"signerId":e["id"],"signer":e["signer"],"locked":e["locked"],"active":true,"created":now()});
+    identity(&mut client, v)?;
+    configure_client(&mut client, v)?;
+    put(E, &client, None)?;
+    Ok(owner_view(client))
 }
 fn valid_peer(peer: &str) -> bool {
     peer.len() == 64
@@ -472,7 +507,7 @@ fn dispatch(e: &V, peer: &str, v: &V, request: &str) -> Res<Option<String>> {
                 .filter(|s| valid_peer(s))
                 .ok_or("Invalid recipient")?
                 .to_owned();
-            let private_key = field(e, "privateKey")?.to_owned();
+            let private_key = field(&signing_identity(e)?, "signingKey")?.to_owned();
             let data = params[1].as_str().ok_or("Missing data")?.to_owned();
             if method.ends_with("_encrypt") {
                 let input = nip::EncryptInput {
@@ -521,7 +556,7 @@ fn decide(e: &V, o: &V, approve: bool, v: &V) -> Res {
         if !permits(e, &format!("sign_event:{}", o["event"]["kind"])) {
             return Err("Policy changed");
         }
-        let mut signer = e.clone();
+        let mut signer = signing_identity(e)?;
         if e["locked"] == true {
             let wrapping = field(v, "unlock")?.to_owned();
             let public_key = nip::get_public_key(&nip::Secret {
@@ -531,7 +566,7 @@ fn decide(e: &V, o: &V, approve: bool, v: &V) -> Res {
             let key = nip::nip44_decrypt(&nip::DecryptInput {
                 private_key: wrapping,
                 public_key,
-                ciphertext: field(e, "wrapped")?.into(),
+                ciphertext: field(&signer, "wrapped")?.into(),
             })
             .plaintext;
             if nip::get_public_key(&nip::Secret {
@@ -543,6 +578,8 @@ fn decide(e: &V, o: &V, approve: bool, v: &V) -> Res {
                 return Err("Wrong key");
             }
             signer["privateKey"] = json!(key);
+        } else {
+            signer["privateKey"] = signer["signingKey"].clone();
         }
         json!({"id":o["request"],"result":sign(&signer,o["event"].clone())?.to_string()})
     } else {
@@ -616,7 +653,12 @@ fn client_cannot_override_relay_or_policy() {
 fn admin(v: V) -> Res {
     let key = field(&v, "id")?;
     let e = active(key)?;
-    match field(&v, "action")? {
+    let action = field(&v, "action")?;
+    if e["signerId"].is_string() && !matches!(action, "retire" | "revoke") {
+        signing_identity(&e)?;
+    }
+    match action {
+        "client" => add_client(&e, &v),
         "connect" => Ok(owner_view(connect(&e)?)),
         "pair" => {
             if e["peer"].is_string() || !alive(&e, now()) {
@@ -661,6 +703,7 @@ fn admin(v: V) -> Res {
                 if retired {
                     row["retired"] = json!(true);
                     row["privateKey"] = V::Null;
+                    row["signingKey"] = V::Null;
                     row["wrapped"] = V::Null;
                     row["active"] = json!(false);
                 }
@@ -774,6 +817,9 @@ use lnbits::extension::scheduler;
 fn maintain(v: V) -> Res {
     let e = get(E, field(&v["data"], "id")?, None)?;
     if e["active"] == true && e["schedule"] == v["scheduleId"] && e["schedule"].is_string() {
+        if e["signerId"].is_string() && signing_identity(&e).is_err() {
+            return disconnect(&e);
+        }
         subscribe(&e, false)?;
     }
     Ok(json!({"ok":true}))
@@ -911,6 +957,9 @@ fn relay(v: V) -> Res {
         return Ok(json!({}));
     }
     let e = active(frame[1].as_str().ok_or("Unknown subscription")?)?;
+    if e["signerId"].is_string() {
+        signing_identity(&e)?;
+    }
     let event = &frame[2];
     if field(&v, "connectionId")? != field(&e, "socket")?
         || event["kind"] != KIND
