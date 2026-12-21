@@ -58,29 +58,40 @@ async function visit(path, width, owner, exercise) {
   }
 }
 
-async function management(frame) {
+async function management(frame, width) {
   await frame.getByText('Fixture', { exact: true }).first().waitFor()
-  await frame
+  const fixture = frame.locator('section').filter({ hasText: 'Fixture' })
+  await fixture
     .getByRole('button', { name: 'Pause', exact: true })
     .first()
     .click()
-  await frame
+  await fixture
     .getByRole('button', { name: 'Resume', exact: true })
     .first()
     .click()
-  await frame
+  await fixture
     .getByRole('button', { name: 'Pause', exact: true })
     .first()
     .waitFor()
-  await frame.getByText('Signing policy', { exact: true }).click()
-  await frame.locator('[name=daily]:visible').first().fill('3')
-  await frame.getByRole('button', { name: 'Save policy' }).click()
+  await fixture.getByText('Signing policy', { exact: true }).click()
+  await fixture.locator('[name=daily]:visible').first().fill('3')
+  await fixture.getByRole('button', { name: 'Save policy' }).click()
   await frame.getByRole('button', { name: 'Refresh' }).click()
   await frame.getByText('approved', { exact: true }).first().waitFor()
   assert.equal(
-    await frame.locator('[name=daily]:visible').first().inputValue(),
+    await fixture.locator('[name=daily]:visible').first().inputValue(),
     '3',
   )
+  const request = frame
+    .locator('section')
+    .filter({ hasText: 'approval-' + width })
+  await request.getByText('Review on ' + width, { exact: false }).waitFor()
+  await request.getByRole('button', { name: 'Approve signature' }).click()
+  await request.getByText('approved', { exact: true }).waitFor()
+  await request.getByText('Clear request contents').click()
+  await request.getByRole('button', { name: 'Clear permanently' }).click()
+  await request.waitFor({ state: 'detached' })
+  await frame.getByText('Request cleared', { exact: true }).first().waitFor()
 }
 
 try {

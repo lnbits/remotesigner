@@ -440,19 +440,97 @@ async def run_tests(base):
                     EXT,
                     flush=True,
                 )
+                entry = await call(
+                    "POST",
+                    "/manage",
+                    dict(
+                        data,
+                        title="Interactive signing",
+                        peer=peer.public_key().to_hex(),
+                        importKey="",
+                        unlock="",
+                    ),
+                )
+                relay = Relay()
+                target = nip.PublicKey.parse(entry["pubkey"])
+                await call("POST", "/manage", dict(action="connect", id=entry["id"]))
+                for width in [1440, 390]:
+                    request = dict(
+                        req,
+                        id="approval-" + str(width),
+                        params=[dict(unsigned, content="Review on " + str(width))],
+                    )
+                    blob = await signer.nip44_encrypt(target, json.dumps(request))
+                    event = (
+                        nip.EventBuilder(nip.Kind(kind), blob)
+                        .tags([nip.Tag.public_key(target)])
+                        .sign_with_keys(peer)
+                    )
+                    await relay.inbox.put(
+                        json.dumps(["EVENT", entry["id"], json.loads(event.as_json())])
+                    )
+                async with asyncio.timeout(10):
+                    while (
+                        len(
+                            (await call("GET", "/dashboard?identity=" + entry["id"]))[
+                                "orders"
+                            ]
+                        )
+                        < 2
+                    ):
+                        await asyncio.sleep(0.1)
+                pending = (await call("GET", "/dashboard?identity=" + entry["id"]))[
+                    "orders"
+                ]
+                assert all(x["status"] == "awaiting approval" for x in pending)
+                assert (
+                    await api.post(
+                        url + "/manage",
+                        json=dict(
+                            action="erase", order=pending[0]["id"], id=entry["id"]
+                        ),
+                    )
+                ).status_code == 400
+                print("Verified owner routes and denied guest access", EXT, flush=True)
+                browser = await asyncio.create_subprocess_exec(
+                    "node",
+                    "dev/browser.mjs",
+                    cwd=ROOT,
+                    env=dict(
+                        os.environ,
+                        BASE_URL=base,
+                        ADMIN_TOKEN=token,
+                        ENTRY_ID=entry["id"],
+                    ),
+                )
+                if await browser.wait():
+                    raise RuntimeError("Browser verification failed")
+                responses = []
+                for frame in relay.sent:
+                    if frame[0] != "EVENT":
+                        continue
+                    response = json.loads(
+                        await signer.nip44_decrypt(target, frame[1]["content"])
+                    )
+                    signed = nip.Event.from_json(response["result"])
+                    assert (
+                        signed.verify()
+                        and json.loads(response["result"])["pubkey"] == entry["signer"]
+                    )
+                    responses.append(response["id"])
+                assert responses == ["approval-1440", "approval-390"]
+                cleared = (await call("GET", "/dashboard?identity=" + entry["id"]))[
+                    "orders"
+                ]
+                assert len(cleared) == 2 and all(
+                    o["status"] == "cleared" and "event" not in o for o in cleared
+                )
+                assert "error" in await rpc(request)
+                print(
+                    "Verified browser approvals, erasure and request replay after erasure"
+                )
             finally:
                 await outbound_websockets.stop(EXT)
-        print("Verified owner routes and denied guest access", EXT, flush=True)
-        browser = await asyncio.create_subprocess_exec(
-            "node",
-            "dev/browser.mjs",
-            cwd=ROOT,
-            env=dict(
-                os.environ, BASE_URL=base, ADMIN_TOKEN=token, ENTRY_ID=entry["id"]
-            ),
-        )
-        if await browser.wait():
-            raise RuntimeError("Browser verification failed")
 
 
 async def test_server(data):

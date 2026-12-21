@@ -164,6 +164,20 @@ fn manage(v: V) -> Res {
 
             Ok(())
         })?)),
+        "erase" => {
+            change(O, field(&v, "order")?, |o| {
+                if o["parent"] != field(&v, "id")?
+                    || (o["status"] == "awaiting approval"
+                        && now().saturating_sub(num(o, "created")) <= 300)
+                {
+                    return Err("Reject the pending request before clearing its contents");
+                }
+                // Retain the request ID to prevent re-signing a replay.
+                *o = json!({"id":o["id"],"parent":o["parent"],"status":"cleared","created":o["created"]});
+                Ok(())
+            })?;
+            Ok(json!({"cleared":true}))
+        }
         "disconnect" => disconnect(&get(E, field(&v, "id")?, None)?),
         "toggle" => {
             let e = change(E, field(&v, "id")?, |e| {

@@ -195,6 +195,11 @@ function entry(e) {
   )
 }
 function record(o) {
+  if (o.status === 'cleared')
+    return card(
+      note('Request cleared'),
+      note(new Date(o.created * 1000).toLocaleString()),
+    )
   const change = (name, data = {}) =>
     action({ action: name, id: o.parent, order: o.id, ...data })
   return card(
@@ -217,6 +222,14 @@ function record(o) {
     ],
     ['approved', 'rejected'].includes(o.status) &&
       button('Resend reply', () => change('resend')),
+    o.status !== 'awaiting approval' &&
+      h('details', [
+        h('summary', 'Clear request contents'),
+        note(
+          'This erases the event and saved reply permanently. The request ID stays blocked against replay.',
+        ),
+        button('Clear permanently', () => change('erase')),
+      ]),
   )
 }
 function owner() {
